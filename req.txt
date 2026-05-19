@@ -1,0 +1,1 @@
+conda create -n residual python=3.10 -c conda-forge --override-channels -y
