@@ -207,7 +207,7 @@ ROLLOUT_FREQ=1000 #5000                         # Run eval rollouts every N step
                                           # 2500 for more granular, 10000 for faster training
 EVAL_NUM_ENVS=4                           # Parallel eval environments
                                           # 4 = safe on 16GB, 8-16 on 48GB GPU
-EVAL_NUM_EPISODES=10 #50                      # Episodes per evaluation
+EVAL_NUM_EPISODES=50                      # Episodes per evaluation
                                           # 50 = reasonable for Lift (short horizon)
                                           # 100 for final/rigorous runs, 20 for quick sanity
 EVAL_CAMERA_SIZE=84                       # Camera resolution for eval rollouts (match dataset)
