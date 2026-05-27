@@ -47,6 +47,9 @@ from resfit.rl_finetuning.utils.hugging_face import _hf_download_buffer, _hf_upl
 from resfit.rl_finetuning.utils.normalization import ActionScaler, StateStandardizer
 from resfit.rl_finetuning.utils.rb_transforms import MultiStepTransform
 
+# trains a policy using RLPD (Reinforcement Learning + Behavioral Cloning)
+
+
 # -----------------------------------------------------------------------------
 # Hugging Face buffer cache helpers (global) ---------------------------------
 # -----------------------------------------------------------------------------

@@ -503,6 +503,17 @@ def _build_eval_episode_length_log(
 
     return log_payload
 
+import torch.nn.functional as F
+# Define OUTSIDE main() - at module level
+class ResizeTensor(torch.nn.Module):
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+    
+    def forward(self, x):
+        """Resize 4D image tensor (B, C, H, W)"""
+        return F.interpolate(x, size=self.size, mode='bilinear', align_corners=False)
+
 
 # -----------------------------------------------------------------------------
 # Main
@@ -646,7 +657,7 @@ def main(cfg: argparse.Namespace):
 
     logger.info("Building LeRobotDataset with inferred delta-timestamps…")
 
-    image_transforms_config = ImageTransformsConfig(enable=True)
+    image_transforms_config = ImageTransformsConfig(enable=False)#True
     image_transforms = ImageTransforms(image_transforms_config)
 
     # Optionally prepend a Resize transform so any dataset resolution can be
@@ -654,9 +665,15 @@ def main(cfg: argparse.Namespace):
     # dataset).  The resize runs *before* color jitter augmentation.
     if cfg.image_size is not None:
         image_transforms = T.Compose([
-            T.Resize((cfg.image_size, cfg.image_size), antialias=True),
-            image_transforms,
+           ResizeTensor((cfg.image_size, cfg.image_size)),
+           image_transforms,
         ])
+       
+        # image_transforms = T.Compose([
+        #     T.Resize((cfg.image_size, cfg.image_size), antialias=True),
+        #     image_transforms,
+        # ])
+        
         # Also make eval use the same camera size unless the user overrode it.
         if "--eval_camera_size" not in sys.argv:
             cfg.eval_camera_size = cfg.image_size

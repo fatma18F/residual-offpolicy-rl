@@ -18,6 +18,7 @@ import torch
 
 from resfit.dexmg.environments.dexmg import VectorizedEnvWrapper
 from resfit.lerobot.policies.act.modeling_act import ACTPolicy
+from resfit.lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
 
 
 class BasePolicyVecEnvWrapper:
@@ -37,7 +38,7 @@ class BasePolicyVecEnvWrapper:
     def __init__(
         self,
         vec_env: VectorizedEnvWrapper,
-        base_policy: ACTPolicy,
+        base_policy: DiffusionPolicy | ACTPolicy,
         action_scaler,
         state_standardizer,
     ):
@@ -109,6 +110,11 @@ class BasePolicyVecEnvWrapper:
         # Store for later use in step
         self._last_base_naction = base_naction
 
+        print("Base policy type:", type(self.base_policy))
+        print("Base action shape:", base_action.shape)
+        print("Base action min/max:", base_action.min().item(), base_action.max().item())
+        print("scaled Base action min/max:", base_naction.min().item(), base_naction.max().item())
+
         return augmented_obs, info
 
     def step(
@@ -153,7 +159,11 @@ class BasePolicyVecEnvWrapper:
         # Handle policy reset for terminated environments
         if terminated.any():
             reset_ids = torch.where(terminated)[0]
-            self.base_policy.reset(env_ids=reset_ids)
+            try:
+                self.base_policy.reset(env_ids=reset_ids)
+            except TypeError:
+                self.base_policy.reset()
+
 
         # Augment observations with base action and apply state standardization
         augmented_obs = self._augment_obs(raw_obs, base_naction)

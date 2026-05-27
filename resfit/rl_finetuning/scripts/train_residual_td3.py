@@ -44,7 +44,10 @@ from tqdm import tqdm
 import wandb
 from resfit.dexmg.environments.dexmg import create_vectorized_env
 from resfit.lerobot.policies.act.configuration_act import ACTConfig
+from resfit.lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig
 from resfit.lerobot.policies.act.modeling_act import ACTPolicy
+from resfit.lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
+
 from resfit.lerobot.utils.load_policy import download_policy_from_wandb, load_policy
 from resfit.rl_finetuning.config.residual_td3 import ResidualTD3DexmgConfig
 from resfit.rl_finetuning.off_policy.common_utils import utils
@@ -208,7 +211,7 @@ def _add_transitions_to_buffer(
 # -----------------------------------------------------------------------------
 # Main training loop -----------------------------------------------------------
 # -----------------------------------------------------------------------------
-def main(cfg: ResidualTD3DexmgConfig):
+def main(cfg: ResidualTD3DexmgConfig) :
     device_str = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device_str)
 
@@ -239,19 +242,28 @@ def main(cfg: ResidualTD3DexmgConfig):
         step=cfg.base_policy.wt_type,
         artifact_version=cfg.base_policy.wt_version,
     )
-
-    base_policy: ACTPolicy = load_policy(policy_dir)
+     
+    base_policy: ACTPolicy | DiffusionPolicy = load_policy(policy_dir)
     base_policy.to(device)
     base_policy.eval()
-    eval_base_policy: ACTPolicy = load_policy(policy_dir)
+    eval_base_policy: ACTPolicy | DiffusionPolicy = load_policy(policy_dir)
     eval_base_policy.to(device)
     eval_base_policy.eval()
 
+    for p in base_policy.parameters():
+        p.requires_grad_(False)
+
+    for p in eval_base_policy.parameters():
+        p.requires_grad_(False)
+
     # Extract the configuration from base policy
     base_cfg = base_policy.config
-
+    
+    #e residual actor does not need to know whether the base action came from ACT or Diffusion.  
     if isinstance(base_cfg, ACTConfig):
         cfg.actor_name = "residual_act"
+    elif isinstance(base_cfg, DiffusionConfig):
+        cfg.actor_name =  "residual_act" #"residual_diffusion"
     else:
         raise ValueError(f"Unknown base policy type: {type(base_cfg)}")
 
@@ -284,7 +296,7 @@ def main(cfg: ResidualTD3DexmgConfig):
     def get_envs(
         env_name: str,
         num_envs: int,
-        base_policy: ACTPolicy,
+        base_policy: ACTPolicy | DiffusionPolicy,
         device: str,
         video_key: str,
         debug: bool,
@@ -422,18 +434,31 @@ def main(cfg: ResidualTD3DexmgConfig):
     if cfg.algo.offline_fraction == 0.0:
         print("Online-only training mode: offline_fraction=0.0")
 
-    # Use TensorDictPrioritizedReplayBuffer with optimized prefetching
-    online_rb = TensorDictPrioritizedReplayBuffer(
-        storage=LazyTensorStorage(max_size=cfg.algo.buffer_size, device="cpu"),
-        alpha=alpha,
-        beta=beta,
-        eps=1e-6,  # Small epsilon added to priorities to prevent zero values
-        priority_key="_priority",
-        transform=MultiStepTransform(n_steps=cfg.algo.n_step, gamma=cfg.algo.gamma),
-        pin_memory=True,
-        prefetch=cfg.algo.prefetch_batches,  # Add prefetching
-        batch_size=online_batch_size,
-    )
+    #Use TensorDictPrioritizedReplayBuffer with optimized prefetching
+    print('cfg.algo.sampling_strategy',cfg.algo.sampling_strategy)
+    if cfg.algo.sampling_strategy == "prioritized_replay":
+        online_rb = TensorDictPrioritizedReplayBuffer(
+            storage=LazyTensorStorage(max_size=cfg.algo.buffer_size, device="cpu"),
+            alpha=alpha,
+            beta=beta,
+            eps=1e-6,  # Small epsilon added to priorities to prevent zero values
+            priority_key="_priority",
+            transform=MultiStepTransform(n_steps=cfg.algo.n_step, gamma=cfg.algo.gamma),
+            pin_memory=True,
+            prefetch=cfg.algo.prefetch_batches,  # Add prefetching
+            batch_size=online_batch_size,
+        )
+    else:
+        from torchrl.data import ReplayBuffer as _RB
+        from torchrl.data.replay_buffers.samplers import RandomSampler
+        online_rb = _RB(
+            storage=LazyTensorStorage(max_size=cfg.algo.buffer_size, device="cpu"),
+            sampler=RandomSampler(),
+            transform=MultiStepTransform(n_steps=cfg.algo.n_step, gamma=cfg.algo.gamma),
+            pin_memory=True,
+            prefetch=cfg.algo.prefetch_batches,
+            batch_size=online_batch_size,
+        )
 
     # ------------------------------------------------------------------
     # Caching layer for online replay buffer ----------------------------
@@ -478,9 +503,14 @@ def main(cfg: ResidualTD3DexmgConfig):
 
     loaded_online_from_cache = False
     if online_cache_dir.exists():
-        print(f"{online_cache_dir} found on disk. Attempting to load...")
         online_rb.sampler._empty()
-        optimized_replay_buffer_loads(online_rb, online_cache_dir)
+        print(f"{online_cache_dir} found on disk. Attempting to load...")
+        if cfg.algo.sampling_strategy != "prioritized_replay":
+            optimized_replay_buffer_loads(online_rb, online_cache_dir)
+
+        else:
+            print("[HF] Skipping replay buffer cache dump for prioritized_replay because TorchRL sampler state is not JSON serializable")
+        
         loaded_online_from_cache = True
         print(f"Loaded online buffer from cache at {online_cache_dir} (size={len(online_rb)})")
 
@@ -518,18 +548,30 @@ def main(cfg: ResidualTD3DexmgConfig):
         print(f"Offline buffer sized for GT-as-base approach: {max_offline_transitions} transitions")
     else:
         print("Online-only mode: creating minimal offline buffer (unused)")
-
-    offline_rb = TensorDictPrioritizedReplayBuffer(
-        storage=LazyTensorStorage(max_size=max_offline_transitions, device="cpu"),
-        alpha=alpha,
-        beta=beta,
-        eps=1e-6,  # Small epsilon added to priorities to prevent zero values
-        priority_key="_priority",
-        transform=MultiStepTransform(n_steps=cfg.algo.n_step, gamma=cfg.algo.gamma),
-        pin_memory=True,
-        prefetch=cfg.algo.prefetch_batches,  # Add prefetching
-        batch_size=max(offline_batch_size, 1),  # Ensure batch_size is at least 1
-    )
+    
+    if cfg.algo.sampling_strategy == "prioritized_replay":
+        offline_rb = TensorDictPrioritizedReplayBuffer(
+            storage=LazyTensorStorage(max_size=max_offline_transitions, device="cpu"),
+            alpha=alpha,
+            beta=beta,
+            eps=1e-6,  # Small epsilon added to priorities to prevent zero values
+            priority_key="_priority",
+            transform=MultiStepTransform(n_steps=cfg.algo.n_step, gamma=cfg.algo.gamma),
+            pin_memory=True,
+            prefetch=cfg.algo.prefetch_batches,  # Add prefetching
+            batch_size=max(offline_batch_size, 1),  # Ensure batch_size is at least 1
+        )
+    else:
+        from torchrl.data import ReplayBuffer as _RB
+        from torchrl.data.replay_buffers.samplers import RandomSampler
+        offline_rb = _RB(
+            storage=LazyTensorStorage(max_size=max_offline_transitions, device="cpu"),
+            sampler=RandomSampler(),
+            transform=MultiStepTransform(n_steps=cfg.algo.n_step, gamma=cfg.algo.gamma),
+            pin_memory=True,
+            prefetch=cfg.algo.prefetch_batches,
+            batch_size=online_batch_size,
+        )
 
     # Normalization functions already defined above - use them
 
@@ -542,7 +584,7 @@ def main(cfg: ResidualTD3DexmgConfig):
         image_keys: list[str],
         num_episodes: int | None = None,
         use_base_policy_for_base_actions: bool = False,
-        base_policy: ACTPolicy | None = None,
+        base_policy: ACTPolicy | DiffusionPolicy |  None = None,
         reward_shaping: bool = False,
     ) -> int:
         """
@@ -570,11 +612,18 @@ def main(cfg: ResidualTD3DexmgConfig):
         episode_cache: dict[int, dict] = {}
         transitions = 0
         step_id = 0
+        last_ep_idx = None
 
         for sample in tqdm(loader, desc="Processing offline dataset"):
             ep_idx = int(sample["episode_index"].item())
             if num_episodes is not None and ep_idx == num_episodes:
                 break
+            
+            if use_base_policy_for_base_actions:
+                if last_ep_idx is None or ep_idx != last_ep_idx:
+                    base_policy.reset()
+                    last_ep_idx = ep_idx
+
 
             # ------------------------------------------------------------------
             # Build observation and action directly for replay buffer ----------
@@ -739,8 +788,12 @@ def main(cfg: ResidualTD3DexmgConfig):
 
             # Save buffer to disk for future runs + upload to Hub ----------------
             cache_dir.mkdir(parents=True, exist_ok=True)
-            optimized_replay_buffer_dumps(offline_rb, cache_dir)
-
+            #optimized_replay_buffer_dumps(offline_rb, cache_dir)
+            if cfg.algo.sampling_strategy != "prioritized_replay":
+                optimized_replay_buffer_dumps(offline_rb, cache_dir)
+            else:
+                print("[HF] Skipping replay buffer cache dump for prioritized_replay because TorchRL sampler state is not JSON serializable")
+        
             with open(cache_dir / "user_metadata.json", "w") as f:
                 json.dump(offline_cache_meta, f, indent=2)
 
@@ -902,6 +955,7 @@ def main(cfg: ResidualTD3DexmgConfig):
     # ------------------------------------------------------------------
     # Resume from checkpoint (if requested) --------------------------------
     # ------------------------------------------------------------------
+    
     if getattr(cfg, "resume_ckpt", None) is not None:
         resume_path = Path(cfg.resume_ckpt)
         # Accept either a direct .pt file or a directory containing checkpoint.pt
